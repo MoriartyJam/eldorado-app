@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import uuid
@@ -83,9 +84,12 @@ RETRY_DELAYS_SECONDS = [5, 10]
 STALE_RUN_AFTER = timedelta(minutes=15)
 KEEP_RUNS = 30
 
+# Log to stdout: some hosts (seenode) show only stdout in the service logs.
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
+    stream=sys.stdout,
+    force=True,
 )
 log = logging.getLogger("eldorado-sync")
 
