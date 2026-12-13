@@ -811,11 +811,49 @@ def start_sync(shop, trigger="manual", dry_run=False, limit=None):
     return True, "Synchronization started"
 
 
+def memory_mb():
+    """Container memory in use (cgroup v2/v1), or None when it cannot be read."""
+    for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        try:
+            with open(path) as handle:
+                return int(handle.read().strip()) // (1024 * 1024)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def memory_limit_mb():
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path) as handle:
+                value = handle.read().strip()
+            if value.isdigit() and int(value) < 1 << 50:
+                return int(value) // (1024 * 1024)
+        except OSError:
+            continue
+    return None
+
+
+def memory_note():
+    used, limit = memory_mb(), memory_limit_mb()
+    if used is None:
+        return "memory n/a"
+    return f"memory {used}/{limit} MB" if limit else f"memory {used} MB"
+
+
+def duration(seconds):
+    seconds = int(max(0, seconds))
+    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m{seconds % 60:02d}s"
+
+
 def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
     recorder = SyncRecorder(shop, trigger, dry_run)
-    prefix = f"[sync:{recorder.id}{' dry-run' if dry_run else ''}]"
+    prefix = f"[sync:{str(recorder.id)[:8]}{' dry-run' if dry_run else ''}]"
     driver = None
+    started = time.time()
     try:
+        log.info("%s step 1/4: loading products tagged %s from Shopify (%s, trigger=%s)",
+                 prefix, SYNC_TAG, shop, trigger)
         shopify = Shopify(shop)
         products = shopify.tagged_products()
         variants = [
@@ -831,8 +869,15 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
         log.info("%s START shop=%s products=%s variants=%s", prefix, shop, len(products), len(variants))
 
         location_id = shopify.location_id()
+        log.info("%s inventory location: %s", prefix, location_id)
+        log.info("%s step 2/4: starting Chrome and signing in to Eldorado (%s)", prefix, memory_note())
+        step_started = time.time()
         driver = create_driver()
         login_eldorado(driver)
+        log.info("%s signed in to Eldorado in %.1fs (%s)", prefix, time.time() - step_started, memory_note())
+        log.info("%s step 3/4: checking %s variants on Eldorado and writing inventory", prefix, len(variants))
+        loop_started = time.time()
+        total = len(variants)
 
         availability = {
             product["id"]: {
@@ -851,10 +896,10 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
             if not sku or not inventory_item.get("tracked"):
                 state["incomplete"] = True
                 skipped += 1
-                recorder.item(
-                    sku or "(empty)", product["title"], "skipped",
-                    "SKU is empty" if not sku else "Inventory is not tracked",
-                )
+                reason = "SKU is empty" if not sku else "Inventory is not tracked"
+                recorder.item(sku or "(empty)", product["title"], "skipped", reason)
+                log.info("%s [%s/%s] %s SKIPPED: %s | %s", prefix, index, total,
+                         sku or "(empty)", reason, product["title"])
                 continue
 
             try:
@@ -864,7 +909,7 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
                 restart_browser = pages_opened > BROWSER_RESTART_EVERY
                 if restart_browser:
                     pages_opened = 1
-                    log.info("%s restarting the browser to free memory", prefix)
+                    log.info("%s restarting Chrome to free memory (%s)", prefix, memory_note())
                 for attempt in range(len(RETRY_DELAYS_SECONDS) + 1):
                     try:
                         if restart_browser:
@@ -908,6 +953,11 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
                      else f"{note} to 0; variant is unavailable{retry_note}"),
                     quantity=quantity, source_url=source_url,
                 )
+                log.info(
+                    "%s [%s/%s] %s qty=%s -> %s%s | %s", prefix, index, total, sku, quantity,
+                    "would set (dry run)" if dry_run else "inventory set",
+                    retry_note, product["title"],
+                )
             except Exception as error:  # noqa: BLE001 - one SKU must not stop the run
                 message = error_text(error)
                 errors += 1
@@ -918,15 +968,28 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
                 else:
                     state["incomplete"] = True
                 recorder.item(sku, product["title"], "error", message)
+                log.warning("%s [%s/%s] %s ERROR: %s | %s", prefix, index, total, sku,
+                            message, product["title"])
 
             if index % PROGRESS_EVERY == 0:
                 recorder.update(success_count=success, error_count=errors, skipped_count=skipped)
-            if index % 25 == 0:
-                log.info("%s progress %s/%s", prefix, index, len(variants))
+            if index % 25 == 0 or index == total:
+                elapsed = time.time() - loop_started
+                eta = elapsed / index * (total - index)
+                log.info(
+                    "%s progress %s/%s (%s%%): updated=%s errors=%s skipped=%s | "
+                    "elapsed %s, about %s left | %s",
+                    prefix, index, total, index * 100 // total, success, errors, skipped,
+                    duration(elapsed), duration(eta), memory_note(),
+                )
 
+        log.info("%s step 4/4: setting product status (ACTIVE/DRAFT) for %s products",
+                 prefix, len(availability))
+        status_counts = {"ACTIVE": 0, "DRAFT": 0, "unchanged": 0}
         for state in availability.values():
             product = state["product"]
             if not state["force_draft"] and (state["incomplete"] or not state["quantities"]):
+                status_counts["unchanged"] += 1
                 log.info("%s status unchanged for %s: availability check incomplete", prefix, product["title"])
                 continue
             status = (
@@ -934,12 +997,14 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
                 else "ACTIVE" if any(quantity > 0 for quantity in state["quantities"])
                 else "DRAFT"
             )
+            reason = f" ({'; '.join(state['reasons'])})" if state["force_draft"] else ""
+            status_counts[status] += 1
             if dry_run:
-                log.info("%s %s: would set status=%s", prefix, product["title"], status)
+                log.info("%s %s: would set status=%s%s", prefix, product["title"], status, reason)
                 continue
             try:
                 shopify.set_product_status(product["id"], status)
-                log.info("%s %s: status=%s", prefix, product["title"], status)
+                log.info("%s %s: status=%s%s", prefix, product["title"], status, reason)
             except Exception as error:  # noqa: BLE001
                 errors += 1
                 recorder.item(
@@ -953,8 +1018,10 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
             error_count=errors, skipped_count=skipped,
         )
         log.info(
-            "%s FINISHED status=%s success=%s errors=%s skipped=%s",
-            prefix, final_status, success, errors, skipped,
+            "%s FINISHED status=%s updated=%s errors=%s skipped=%s | products: ACTIVE=%s "
+            "DRAFT=%s unchanged=%s | took %s",
+            prefix, final_status, success, errors, skipped, status_counts["ACTIVE"],
+            status_counts["DRAFT"], status_counts["unchanged"], duration(time.time() - started),
         )
         return recorder.id
     except Exception as error:
