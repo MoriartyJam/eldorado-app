@@ -1271,8 +1271,6 @@ def startup():
     if _started:
         return
     _started = True
-    # Printed to the service logs so the Shopify IP allowlist can be filled in.
-    threading.Thread(target=log_outbound_network, name="outbound-ip", daemon=True).start()
     init_db()
     close_stale_runs()
     if SCHEDULER_ENABLED:
@@ -1284,8 +1282,16 @@ def startup():
         log.info("[scheduler] started; interval %s h", SYNC_INTERVAL_HOURS)
 
 
+# Printed to the service logs so the Shopify IP allowlist can be filled in.
+threading.Thread(target=log_outbound_network, name="outbound-ip", daemon=True).start()
+
 if DATABASE_URL:
     startup()
+else:
+    log.warning(
+        "[config] DATABASE_URL is not set: the database, OAuth install and the "
+        "scheduler are disabled. Add DATABASE_URL to the service environment."
+    )
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT, debug=False)
