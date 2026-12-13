@@ -81,6 +81,9 @@ CHROMEDRIVER_PATH = env("CHROMEDRIVER_PATH")
 PORT = int(env("PORT", "80") or 80)
 
 RETRY_DELAYS_SECONDS = [5, 10]
+# Chrome grows in memory page by page; restart it regularly so small servers survive.
+BROWSER_RESTART_EVERY = int(env("BROWSER_RESTART_EVERY", "20") or 20)
+PROGRESS_EVERY = 5
 STALE_RUN_AFTER = timedelta(minutes=15)
 KEEP_RUNS = 30
 
@@ -491,8 +494,16 @@ def create_driver():
     for argument in (
         "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
         "--disable-extensions", "--window-size=1440,1200",
+        # Keep memory low on small servers (512 MB): no images, one renderer, no extras.
+        "--blink-settings=imagesEnabled=false", "--renderer-process-limit=1",
+        "--disable-background-networking", "--disable-renderer-backgrounding",
+        "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
+        "--js-flags=--max-old-space-size=256", "--mute-audio",
     ):
         options.add_argument(argument)
+    options.add_experimental_option(
+        "prefs", {"profile.managed_default_content_settings.images": 2}
+    )
     if CHROME_BIN:
         options.binary_location = CHROME_BIN
     service = Service(executable_path=CHROMEDRIVER_PATH) if CHROMEDRIVER_PATH else Service()
@@ -831,6 +842,7 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
             for product in products
         }
         success = errors = skipped = 0
+        pages_opened = 0
 
         for index, (variant, product) in enumerate(variants, start=1):
             state = availability[product["id"]]
@@ -848,7 +860,11 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
             try:
                 quantity = source_url = None
                 retries = 0
-                restart_browser = False
+                pages_opened += 1
+                restart_browser = pages_opened > BROWSER_RESTART_EVERY
+                if restart_browser:
+                    pages_opened = 1
+                    log.info("%s restarting the browser to free memory", prefix)
                 for attempt in range(len(RETRY_DELAYS_SECONDS) + 1):
                     try:
                         if restart_browser:
@@ -903,8 +919,9 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
                     state["incomplete"] = True
                 recorder.item(sku, product["title"], "error", message)
 
-            if index % 25 == 0:
+            if index % PROGRESS_EVERY == 0:
                 recorder.update(success_count=success, error_count=errors, skipped_count=skipped)
+            if index % 25 == 0:
                 log.info("%s progress %s/%s", prefix, index, len(variants))
 
         for state in availability.values():
