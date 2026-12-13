@@ -1211,11 +1211,8 @@ def api_check_browser():
             driver.quit()
 
 
-@app.get("/api/outbound-ip")
-def api_outbound_ip():
-    """Public IP address this server uses for outgoing requests (for Shopify IP allowlists)."""
-    if not bearer_ok():
-        return jsonify({"error": "Unauthorized"}), 401
+def outbound_network():
+    """Public IP/network this server uses for outgoing requests (for Shopify IP allowlists)."""
     result = {}
     for name, url in (("ipv4", "https://api.ipify.org"), ("ipv6", "https://api64.ipify.org")):
         try:
@@ -1227,9 +1224,24 @@ def api_outbound_ip():
         info = requests.get("https://ipinfo.io/json", timeout=10).json()
         result["network"] = info.get("org")
         result["asn"] = str(info.get("org") or "").split(" ")[0] or None
+        result["country"] = info.get("country")
     except (requests.RequestException, ValueError) as error:
         result["asn"] = f"error: {error.__class__.__name__}"
-    return jsonify(result)
+    return result
+
+
+def log_outbound_network():
+    try:
+        log.info("[outbound-ip] %s", json.dumps(outbound_network()))
+    except Exception:  # noqa: BLE001 - informational only
+        log.warning("[outbound-ip] could not detect outbound IP", exc_info=True)
+
+
+@app.get("/api/outbound-ip")
+def api_outbound_ip():
+    if not bearer_ok():
+        return jsonify({"error": "Unauthorized"}), 401
+    return jsonify(outbound_network())
 
 
 @app.post("/webhooks/app-uninstalled")
@@ -1259,6 +1271,8 @@ def startup():
     if _started:
         return
     _started = True
+    # Printed to the service logs so the Shopify IP allowlist can be filled in.
+    threading.Thread(target=log_outbound_network, name="outbound-ip", daemon=True).start()
     init_db()
     close_stale_runs()
     if SCHEDULER_ENABLED:
