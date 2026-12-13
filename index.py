@@ -1211,6 +1211,20 @@ def api_check_browser():
             driver.quit()
 
 
+@app.get("/api/outbound-ip")
+def api_outbound_ip():
+    """Public IP address this server uses for outgoing requests (for Shopify IP allowlists)."""
+    if not bearer_ok():
+        return jsonify({"error": "Unauthorized"}), 401
+    result = {}
+    for name, url in (("ipv4", "https://api.ipify.org"), ("ipv6", "https://api64.ipify.org")):
+        try:
+            result[name] = requests.get(url, timeout=10).text.strip()
+        except requests.RequestException as error:
+            result[name] = f"error: {error.__class__.__name__}"
+    return jsonify(result)
+
+
 @app.post("/webhooks/app-uninstalled")
 def app_uninstalled():
     if not verify_webhook(request.get_data(), request.headers.get("X-Shopify-Hmac-Sha256", "")):

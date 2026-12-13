@@ -119,6 +119,7 @@ curl -H "Authorization: Bearer $SYNC_SECRET" https://<сервис>/api/status
 | `POST /api/sync` | запуск: `{"shop"?, "dry_run"?, "limit"?}` | `Bearer SYNC_SECRET` |
 | `GET /api/status` | следующий запуск и последний результат | `Bearer SYNC_SECRET` |
 | `GET /api/check-browser?login=1` | проверка Chrome и входа в Eldorado | `Bearer SYNC_SECRET` |
+| `GET /api/outbound-ip` | внешний IP сервера (для IP allowlist в Shopify) | `Bearer SYNC_SECRET` |
 | `POST /webhooks/app-uninstalled` | удаление токена при удалении приложения | HMAC вебхука |
 | `GET /health` | проверка, что сервис жив | — |
 
