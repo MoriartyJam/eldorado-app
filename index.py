@@ -1222,6 +1222,13 @@ def api_outbound_ip():
             result[name] = requests.get(url, timeout=10).text.strip()
         except requests.RequestException as error:
             result[name] = f"error: {error.__class__.__name__}"
+    try:
+        # "org" looks like "AS16509 Amazon.com, Inc." -> network (ASN) for the allowlist.
+        info = requests.get("https://ipinfo.io/json", timeout=10).json()
+        result["network"] = info.get("org")
+        result["asn"] = str(info.get("org") or "").split(" ")[0] or None
+    except (requests.RequestException, ValueError) as error:
+        result["asn"] = f"error: {error.__class__.__name__}"
     return jsonify(result)
 
 
