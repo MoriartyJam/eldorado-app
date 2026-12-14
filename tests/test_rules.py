@@ -36,6 +36,8 @@ class Rules(unittest.TestCase):
         self.assertTrue(draft("https://www.eldorado.net/product/replace-me-ftd2527-gr-ml-1"))
         self.assertTrue(draft("https://www.eldorado.net/REPLACE-ME-JO44020-1.html"))
         self.assertFalse(draft("SKU mismatch: Shopify has A, Eldorado page has B"))
+        # Live page without a stock line: inventory 0, status kept, never DRAFT.
+        self.assertFalse(draft("Available quantity was not found on the Eldorado page"))
 
     def test_retryable(self):
         self.assertTrue(index.is_retryable("Eldorado page did not load (timeout)"))

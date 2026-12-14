@@ -81,6 +81,8 @@ CHROMEDRIVER_PATH = env("CHROMEDRIVER_PATH")
 PORT = int(env("PORT", "80") or 80)
 
 RETRY_DELAYS_SECONDS = [5, 10]
+# Live page but no stock line: reload it this many times before giving up.
+QUANTITY_RETRY_DELAYS_SECONDS = [10, 10]
 # Chrome grows in memory page by page; restart it regularly so small servers survive.
 BROWSER_RESTART_EVERY = int(env("BROWSER_RESTART_EVERY", "20") or 20)
 PROGRESS_EVERY = 5
@@ -450,18 +452,23 @@ def parse_commerce_text(body_text):
     else:
         quantity = None
     if has_map_price and quantity is None:
-        raise RuntimeError("Available quantity was not found on the Eldorado page")
+        raise RuntimeError(QUANTITY_NOT_FOUND)
     return quantity
 
 
 def should_draft_for_source_error(message):
     value = str(message or "")
+    # "Available quantity was not found" is not here: the page is live, so the
+    # variant gets inventory 0 and keeps its status (see sync_shop).
     return bool(
         re.search(r"Eldorado source URL is no longer available", value, re.I)
         or re.search(r"Eldorado source URL is missing", value, re.I)
         or re.search(r"(?:^|[/-])replace-me(?:[/-]|$)", value, re.I)
-        or re.search(r"Available quantity was not found on the Eldorado page", value, re.I)
     )
+
+
+QUANTITY_NOT_FOUND = "Available quantity was not found on the Eldorado page"
+QUANTITY_NOT_FOUND_RE = re.compile(re.escape(QUANTITY_NOT_FOUND), re.I)
 
 
 RETRYABLE_RE = re.compile(
@@ -902,15 +909,16 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
                          sku or "(empty)", reason, product["title"])
                 continue
 
+            saved_url = (product.get("sourceUrl") or {}).get("value")
             try:
                 quantity = source_url = None
-                retries = 0
+                retries = quantity_retries = 0
                 pages_opened += 1
                 restart_browser = pages_opened > BROWSER_RESTART_EVERY
                 if restart_browser:
                     pages_opened = 1
                     log.info("%s restarting Chrome to free memory (%s)", prefix, memory_note())
-                for attempt in range(len(RETRY_DELAYS_SECONDS) + 1):
+                while True:
                     try:
                         if restart_browser:
                             try:
@@ -920,32 +928,40 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
                             driver = create_driver()
                             login_eldorado(driver)
                             restart_browser = False
-                        quantity, source_url = eldorado_quantity(
-                            driver,
-                            normalize_sku(sku),
-                            ((product.get("sourceUrl") or {}).get("value")),
-                        )
+                        quantity, source_url = eldorado_quantity(driver, normalize_sku(sku), saved_url)
+                        if quantity is None:
+                            raise RuntimeError(QUANTITY_NOT_FOUND)
                         break
                     except Exception as error:  # noqa: BLE001 - classified below
                         message = error_text(error)
-                        if attempt >= len(RETRY_DELAYS_SECONDS) or not is_retryable(message):
+                        if (QUANTITY_NOT_FOUND_RE.search(message)
+                                and quantity_retries < len(QUANTITY_RETRY_DELAYS_SECONDS)):
+                            # The page is live but the stock line did not show: reload it.
+                            delay = QUANTITY_RETRY_DELAYS_SECONDS[quantity_retries]
+                            quantity_retries += 1
+                            log.warning(
+                                "%s [%s/%s] %s stock not found on the page; reload %s/%s in %ss",
+                                prefix, index, total, sku, quantity_retries,
+                                len(QUANTITY_RETRY_DELAYS_SECONDS), delay,
+                            )
+                            time.sleep(delay)
+                            continue
+                        if retries >= len(RETRY_DELAYS_SECONDS) or not is_retryable(message):
                             raise
-                        retries += 1
                         restart_browser = restart_browser or bool(LOST_BROWSER_RE.search(message))
-                        delay = RETRY_DELAYS_SECONDS[attempt]
+                        delay = RETRY_DELAYS_SECONDS[retries]
+                        retries += 1
                         log.warning(
                             "%s sku=%s temporary error on attempt %s; retrying in %ss: %s",
-                            prefix, sku, attempt + 1, delay, message,
+                            prefix, sku, retries, delay, message,
                         )
                         time.sleep(delay)
 
-                if quantity is None:
-                    raise RuntimeError("Available quantity was not found on the Eldorado page")
                 if not dry_run:
                     shopify.set_inventory(location_id, inventory_item["id"], quantity)
                 state["quantities"].append(quantity)
                 success += 1
-                retry_note = f" after {retries} retries" if retries else ""
+                retry_note = f" after {retries + quantity_retries} retries" if retries + quantity_retries else ""
                 note = "would update (dry run)" if dry_run else "Inventory updated"
                 recorder.item(
                     sku, product["title"], "active" if quantity > 0 else "inactive",
@@ -961,13 +977,32 @@ def sync_shop(shop, trigger="manual", dry_run=False, limit=None):
             except Exception as error:  # noqa: BLE001 - one SKU must not stop the run
                 message = error_text(error)
                 errors += 1
-                if should_draft_for_source_error(message):
-                    state["force_draft"] = True
-                    state["reasons"].append(f"{sku}: {message}")
-                    message = f"{message}; product will be set to DRAFT"
-                else:
+                if QUANTITY_NOT_FOUND_RE.search(message):
+                    # Live page, stock line still missing after reloads: inventory 0,
+                    # product status untouched; the next run tries again.
                     state["incomplete"] = True
-                recorder.item(sku, product["title"], "error", message)
+                    attempts = len(QUANTITY_RETRY_DELAYS_SECONDS) + 1
+                    try:
+                        if not dry_run:
+                            shopify.set_inventory(location_id, inventory_item["id"], 0)
+                        message = (
+                            f"{message} after {attempts} attempts; inventory "
+                            f"{'would be ' if dry_run else ''}set to 0, product status unchanged; "
+                            "will retry on the next run"
+                        )
+                    except Exception as set_error:  # noqa: BLE001
+                        message = (f"{message} after {attempts} attempts; setting inventory to 0 "
+                                   f"failed: {error_text(set_error)}")
+                    recorder.item(sku, product["title"], "error", message,
+                                  quantity=0, source_url=saved_url)
+                else:
+                    if should_draft_for_source_error(message):
+                        state["force_draft"] = True
+                        state["reasons"].append(f"{sku}: {message}")
+                        message = f"{message}; product will be set to DRAFT"
+                    else:
+                        state["incomplete"] = True
+                    recorder.item(sku, product["title"], "error", message)
                 log.warning("%s [%s/%s] %s ERROR: %s | %s", prefix, index, total, sku,
                             message, product["title"])
 
